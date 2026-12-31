@@ -82,9 +82,12 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
     var corpo = await cifrar(obj), r = null, detalhe = '';
     try { r = await fetch(BASE + topico, { method: 'POST', body: corpo }); if (!r.ok) detalhe = 'HTTP ' + r.status; }
     catch (e1) {
-      detalhe = 'resposta bloqueada (' + (e1 && e1.message || e1) + ')';
-      try { await fetch(BASE + topico, { method: 'POST', body: corpo, mode: 'no-cors' }); }
-      catch (e2) { throw new Error('rede: ' + (e2 && e2.message || e2)); }
+      detalhe = 'POST bloqueado (' + (e1 && e1.message || e1) + ')';
+      // Plano B: publicar por GET (o ntfy.sh aceita /canal/publish?message=...), que o navegador do celular costuma deixar passar
+      try {
+        var r2 = await fetch(BASE + topico + '/publish?message=' + encodeURIComponent(corpo), { cache: 'no-store' });
+        if (r2.ok) detalhe = ''; else detalhe += '; GET: HTTP ' + r2.status;
+      } catch (e2) { detalhe += '; GET: ' + (e2 && e2.message || e2); }
     }
     // Confere se a mensagem realmente chegou ao canal (o envio "sem resposta" não garante nada)
     var achou = null;
