@@ -79,18 +79,28 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
     var out = new Uint8Array(12 + ct.byteLength); out.set(iv, 0); out.set(new Uint8Array(ct), 12);
     return b64u(out);
   }
+  function ehFirebase() { return /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(firebaseio\.com|firebasedatabase\.app)\/$/i.test(BASE); }
   async function postar(obj) {
     var corpo = await cifrar(obj), r = null, detalhe = '';
+    if (ehFirebase()) {
+      // Firebase Realtime Database: cada mensagem é um item novo em hubcel/<canal>
+      var urlFb = BASE + 'hubcel/' + topico + '.json';
+      try { r = await fetch(urlFb, { method: 'POST', body: JSON.stringify(corpo) }); if (!r.ok) detalhe = 'HTTP ' + r.status + (r.status === 401 || r.status === 403 ? ' (regras do banco não liberam escrita)' : ''); }
+      catch (e0) { detalhe = 'sem conexão com o relé (' + (e0 && e0.message || e0) + ')'; }
+      if (detalhe) throw new Error(detalhe);
+      var rj = await r.json().catch(function () { return {}; });
+      $('diag').textContent = '';
+      return !!(rj && rj.name);
+    }
     try { r = await fetch(BASE + topico, { method: 'POST', body: corpo }); if (!r.ok) detalhe = 'HTTP ' + r.status; }
     catch (e1) {
       detalhe = 'POST bloqueado (' + (e1 && e1.message || e1) + ')';
-      // Plano B: publicar por GET (o ntfy.sh aceita /canal/publish?message=...), que o navegador do celular costuma deixar passar
       try {
         var r2 = await fetch(BASE + topico + '/publish?message=' + encodeURIComponent(corpo), { cache: 'no-store' });
         if (r2.ok) detalhe = ''; else detalhe += '; GET: HTTP ' + r2.status;
       } catch (e2) { detalhe += '; GET: ' + (e2 && e2.message || e2); }
     }
-    // Confere se a mensagem realmente chegou ao canal (o envio "sem resposta" não garante nada)
+    // Confere se a mensagem realmente chegou ao canal
     var achou = null;
     for (var t = 0; t < 3 && achou !== true; t++) {
       await new Promise(function (x) { setTimeout(x, 500 * (t + 1)); });
@@ -100,7 +110,7 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
         var txt = await g.text(); achou = txt.indexOf(corpo) >= 0;
       } catch (e3) { achou = null; break; }
     }
-    if (achou === false) throw new Error('o serviço não registrou a mensagem' + (detalhe ? ' — ' + detalhe : '') + '. Pode ser limite de uso do ntfy.sh na sua rede: tente em outro Wi‑Fi.');
+    if (achou === false) throw new Error('o serviço não registrou a mensagem' + (detalhe ? ' — ' + detalhe : '') + '. Pode ser limite de uso do ntfy.sh na sua rede: use o relé próprio (veja o LEIA-ME).');
     if (achou === null && r && !r.ok) throw new Error(detalhe);
     $('diag').textContent = '';
     return achou === true;
