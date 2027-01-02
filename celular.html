@@ -25,6 +25,7 @@ button:disabled { opacity:.5; }
 [hidden] { display:none !important; }
 #diag { font-size:12px; color:var(--er); min-height:16px; word-break:break-word; }
 input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px solid var(--bd); border-radius:8px; font:inherit; background:var(--sf); }
+input[type=range] { width:100%; height:32px; }
 #achados { display:flex; flex-wrap:wrap; gap:8px; }
 #achados .msg { width:100%; font-size:14px; color:var(--tx2); }
 #achados button { height:44px; font-size:15px; word-break:break-all; }
@@ -41,12 +42,261 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
 <main>
   <div id="cam"><video id="video" playsinline muted></video><div id="mira" hidden></div><div id="aviso">Toque em “Ligar câmera” para começar.</div></div>
   <div class="linha"><button id="btnCam" class="pri">Ligar câmera</button><button id="btnLanterna" hidden>Lanterna</button></div>
+  <input id="zoom" type="range" hidden aria-label="Zoom">
   <div class="linha"><button id="btnFoto" style="flex:1">Foto da etiqueta rasurada</button><input id="inFoto" type="file" accept="image/*" capture="environment" hidden></div>
   <div id="achados"></div>
   <div class="linha"><input id="manual" type="text" inputmode="text" placeholder="Digitar código" autocomplete="off"><button id="btnManual">Enviar</button></div>
   <div id="diag"></div><ul id="lista"></ul><div id="vazio">Nenhum código lido ainda.</div>
   <div class="rod">Os códigos vão criptografados para o computador. Nada fica salvo aqui.</div>
 </main>
+<script>
+/* Leitor de Code 128 para etiqueta riscada/suja.
+   Ideia: em vez de ler uma linha só (como os leitores comuns), alinha a imagem, junta TODAS as linhas do código
+   (maioria por coluna, o que apaga riscos que só cobrem parte das linhas) e lê o perfil limpo. Confere pelo dígito verificador. */
+var Rasurado = (function () {
+  'use strict';
+  var PAD = ['212222','222122','222221','121223','121322','131222','122213','122312','132212','221213','221312','231212','112232','122132','122231','113222','123122','123221','223211','221132','221231','213212','223112','312131','311222','321122','321221','312212','322112','322211','212123','212321','232121','111323','131123','131321','112313','132113','132311','211313','231113','231311','112133','112331','132131','113123','113321','133121','313121','211331','231131','213113','213311','213131','311123','311321','331121','312113','312311','332111','314111','221411','431111','111224','111422','121124','121421','141122','141221','112214','112412','122114','122411','142112','142211','241211','221114','413111','241112','134111','111242','121142','121241','114212','124112','124211','411212','421112','421211','212141','214121','412121','111143','111341','131141','114113','114311','411113','411311','113141','114131','311141','411131','211412','211214','211232'];
+  var BITS = PAD.map(function (p) { var b = [], i, k; for (i = 0; i < p.length; i++) for (k = 0; k < +p[i]; k++) b.push(i % 2 === 0 ? 1 : 0); return b; });
+  var STOP = [1,1,0,0,0,1,1,1,0,1,0,1,1];
+
+  function cinzaDe(canvas, maxLado) {
+    var e = Math.min(1, maxLado / Math.max(canvas.width, canvas.height)), w = Math.round(canvas.width * e), h = Math.round(canvas.height * e);
+    var c = document.createElement('canvas'); c.width = w; c.height = h; var g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(canvas, 0, 0, w, h);
+    var d = g.getImageData(0, 0, w, h).data, o = new Uint8Array(w * h);
+    for (var i = 0, n = w * h; i < n; i++) o[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+    return { d: o, w: w, h: h };
+  }
+  function rodar(img, th) {
+    var cs = Math.cos(th), sn = Math.sin(th), w = img.w, h = img.h;
+    var W2 = Math.ceil(Math.abs(w * cs) + Math.abs(h * sn)), H2 = Math.ceil(Math.abs(w * sn) + Math.abs(h * cs));
+    var out = new Uint8Array(W2 * H2).fill(255), cx = w / 2, cy = h / 2, cx2 = W2 / 2, cy2 = H2 / 2;
+    for (var y = 0; y < H2; y++) {
+      var ry = y - cy2;
+      for (var x = 0; x < W2; x++) {
+        var rx = x - cx2, sx = Math.round(cs * rx + sn * ry + cx), sy = Math.round(-sn * rx + cs * ry + cy);
+        if (sx >= 0 && sx < w && sy >= 0 && sy < h) out[y * W2 + x] = img.d[sy * w + sx];
+      }
+    }
+    return { d: out, w: W2, h: H2 };
+  }
+  // procura retângulos com cara de código de barras (muita variação na horizontal e pouca na vertical), em vários ângulos
+  function candidatos(peq) {
+    var B = 12, achados = [];
+    for (var ang = -88; ang <= 88; ang += 8) {
+      var th = ang * Math.PI / 180, r = rodar(peq, th), w = r.w, h = r.h, d = r.d;
+      var gw = Math.floor(w / B), gh = Math.floor(h / B), EX = new Float32Array(gw * gh), EY = new Float32Array(gw * gh);
+      for (var y = 1; y < gh * B - 1; y++) {
+        var by = (y / B) | 0, o = y * w;
+        for (var x = 1; x < gw * B - 1; x++) {
+          var bi = by * gw + ((x / B) | 0);
+          EX[bi] += Math.abs(d[o + x + 1] - d[o + x - 1]); EY[bi] += Math.abs(d[o + w + x] - d[o - w + x]);
+        }
+      }
+      var fl = new Uint8Array(gw * gh), area = B * B;
+      for (var i = 0; i < gw * gh; i++) fl[i] = (EX[i] / area > 22 && EY[i] < 0.42 * EX[i]) ? 1 : 0;
+      var dil = new Uint8Array(gw * gh);
+      for (var yy = 0; yy < gh; yy++) for (var xx = 0; xx < gw; xx++) { if (!fl[yy * gw + xx]) continue; for (var b2 = -1; b2 <= 1; b2++) { var nx = xx + b2; if (nx >= 0 && nx < gw) dil[yy * gw + nx] = 1; } }
+      var vis = new Uint8Array(gw * gh);
+      for (var s = 0; s < gw * gh; s++) {
+        if (!dil[s] || vis[s]) continue;
+        var pilha = [s], x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1, soma = 0, cnt = 0; vis[s] = 1;
+        while (pilha.length) {
+          var p = pilha.pop(), px = p % gw, py = (p / gw) | 0; if (px < x0) x0 = px; if (px > x1) x1 = px; if (py < y0) y0 = py; if (py > y1) y1 = py; if (fl[p]) { soma += EX[p]; cnt++; }
+          for (var a2 = -1; a2 <= 1; a2++) for (var b3 = -1; b3 <= 1; b3++) { var qy = py + a2, qx = px + b3; if (qy < 0 || qy >= gh || qx < 0 || qx >= gw) continue; var q = qy * gw + qx; if (dil[q] && !vis[q]) { vis[q] = 1; pilha.push(q); } }
+        }
+        var bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+        if (cnt >= 6 && bw >= 5 && bh >= 2 && bw * bh <= gw * gh * 0.5) achados.push({ ang: ang, x: x0 * B, y: y0 * B, w: bw * B, h: bh * B, score: soma * Math.min(1, cnt / (bw * bh)), W: w, H: h });
+      }
+    }
+    achados.sort(function (a, b) { return b.score - a.score; });
+    var fim = [];
+    achados.forEach(function (c) {
+      var cx = c.x + c.w / 2, cy = c.y + c.h / 2;
+      for (var i = 0; i < fim.length; i++) { var f = fim[i]; if (Math.abs(f.ang - c.ang) <= 16 && Math.abs(f.cx - cx) < f.w && Math.abs(f.cy - cy) < f.h) return; }
+      c.cx = cx; c.cy = cy; if (fim.length < 8) fim.push(c);
+    });
+    return fim;
+  }
+
+  function charsDe(vals) {
+    var set = null, out = '', i, v;
+    for (i = 0; i < vals.length; i++) {
+      v = vals[i];
+      if (i === 0) { set = v === 103 ? 'A' : v === 104 ? 'B' : 'C'; continue; }
+      if (set === 'C') { if (v < 100) out += (v < 10 ? '0' : '') + v; else if (v === 100) set = 'B'; else if (v === 101) set = 'A'; }
+      else if (v === 99) set = 'C'; else if (v === 100) { if (set !== 'B') set = 'B'; } else if (v === 101) { if (set !== 'A') set = 'A'; }
+      else if (v < 96) out += set === 'A' ? (v < 64 ? String.fromCharCode(v + 32) : String.fromCharCode(v - 64)) : String.fromCharCode(v + 32);
+    }
+    return out;
+  }
+  function custo(P, x, m, bits, n) { // diferença entre o perfil (0..1) e o padrão de n módulos que começa em x
+    var c = 0;
+    for (var j = 0; j < n; j++) {
+      var a = x + (j + 0.2) * m, b = x + (j + 0.8) * m, ia = Math.max(0, Math.floor(a)), ib = Math.min(P.length - 1, Math.ceil(b)), s = 0, k = 0;
+      for (var t = ia; t <= ib; t++) { s += P[t]; k++; }
+      c += Math.abs((k ? s / k : 0) - bits[j]);
+    }
+    return c;
+  }
+  function topSimbolos(P, x, m, k) {
+    var l = []; for (var s = 0; s < 103; s++) l.push({ s: s, c: custo(P, x, m, BITS[s], 11) });
+    l.sort(function (a, b) { return a.c - b.c; }); return l.slice(0, k);
+  }
+  function checkOk(vals) { var N = vals.length, soma = vals[0]; for (var k = 1; k < N - 1; k++) soma += k * vals[k]; return soma % 103 === vals[N - 1]; }
+  var FORMATO = /^\d{6,}\$\d{2,}$/;
+  function melhorSimbolo(P, x, m) {
+    var best = -1, bc = 1e9;
+    for (var s = 0; s < 106; s++) { var c = custo(P, x, m, BITS[s], 11); if (c < bc) { bc = c; best = s; } }
+    return { s: best, c: bc };
+  }
+  function lerPerfil(P) { // procura início/fim e tenta decodificar; devolve [{valor, custo}]
+    var n = P.length, bin = new Uint8Array(n), i;
+    for (i = 0; i < n; i++) bin[i] = P[i] > 0.5 ? 1 : 0;
+    var ini = [], fimv = [];
+    for (i = 0; i < n; i++) { if (bin[i] && (i === 0 || !bin[i - 1])) ini.push(i); if (bin[i] && (i === n - 1 || !bin[i + 1])) fimv.push(i + 1); }
+    var xs = ini.slice(0, 10), xe = fimv.slice(-10), res = [];
+    for (var a = 0; a < xs.length; a++) for (var b = 0; b < xe.length; b++) {
+      var L = xe[b] - xs[a]; if (L < 80) continue;
+      for (var N = 4; N <= 44; N++) {
+        var m = L / (11 * N + 13); if (m < 1.2) break; if (m > 14) continue;
+        var s0 = melhorSimbolo(P, xs[a], m); if (s0.s < 103 || s0.c > 4.2) continue;
+        if (custo(P, xs[a] + 11 * N * m, m, STOP, 13) > 4.8) continue;
+        var vals = [s0.s], tot = s0.c, ok = true;
+        for (var k = 1; k < N; k++) { var sk = melhorSimbolo(P, xs[a] + 11 * k * m, m); if (sk.c > 4.2 || sk.s >= 103) { ok = false; break; } vals.push(sk.s); tot += sk.c; }
+        if (!ok) continue;
+        if (!checkOk(vals)) {
+          continue; // (conserto de símbolos testado e desligado: gerava leituras falsas)
+          if (tot / N > 3.4) continue;
+          // tenta consertar 1 ou 2 símbolos usando o dígito verificador e o formato ID$volume
+          var alt = []; for (k = 1; k < N; k++) alt.push(topSimbolos(P, xs[a] + 11 * k * m, m, 3));
+          var ruins = []; for (k = 0; k < alt.length; k++) ruins.push(k); ruins.sort(function (p, q) { return alt[q][0].c - alt[p][0].c; }); ruins = ruins.slice(0, 9);
+          var feito = false;
+          function tenta(v2) { if (!checkOk(v2)) return false; var t2 = charsDe(v2.slice(0, N - 1)); if (!FORMATO.test(t2)) return false; res.push({ valor: t2, custo: 2.5 + tot / N * 0.1 }); return true; }
+          for (var p1 = 0; p1 < ruins.length && !feito; p1++) for (var a1 = 0; a1 < 3 && !feito; a1++) {
+            var v1 = vals.slice(); v1[ruins[p1] + 1] = alt[ruins[p1]][a1].s;
+            if (a1 > 0 || true) { if (tenta(v1)) { feito = true; break; } }
+            for (var p2 = p1 + 1; p2 < ruins.length && !feito; p2++) for (var a2 = 1; a2 < 3 && !feito; a2++) { var v2 = v1.slice(); v2[ruins[p2] + 1] = alt[ruins[p2]][a2].s; if (tenta(v2)) feito = true; }
+          }
+          continue;
+        }
+        var txt = charsDe(vals.slice(0, N - 1)); if (!txt) continue;
+        if (tot / N <= 2.2) res.push({ valor: txt, custo: tot / N + 1 });
+      }
+    }
+    return res;
+  }
+
+  // Leitura por bordas ("de borda a borda parecida"): imune a tinta que engorda ou afina as barras
+  var PSUM = PAD.map(function (p) { var a = p.split('').map(Number); return [a[0] + a[1], a[2] + a[3], a[4] + a[5], a[1] + a[2], a[3] + a[4]]; });
+  function bordas(P) {
+    var r = [], f = [], i, n = P.length;
+    for (i = 1; i < n; i++) {
+      var a = P[i - 1] - 0.5, b = P[i] - 0.5;
+      if (a < 0 && b >= 0) r.push(i - 1 + (-a) / (b - a)); else if (a >= 0 && b < 0) f.push(i - 1 + a / (a - b));
+    }
+    var e = []; r.forEach(function (x) { e.push([x, 1]); }); f.forEach(function (x) { e.push([x, 0]); });
+    e.sort(function (p, q) { return p[0] - q[0]; });
+    return e;
+  }
+  function simboloBordas(E, i) { // E[i] deve ser uma borda de subida; precisa de E[i..i+6]
+    if (i + 6 >= E.length) return null;
+    for (var k = 0; k < 7; k++) if (E[i + k][1] !== (k % 2 === 0 ? 1 : 0)) return null;
+    var r0 = E[i][0], f0 = E[i + 1][0], r1 = E[i + 2][0], f1 = E[i + 3][0], r2 = E[i + 4][0], f2 = E[i + 5][0], r3 = E[i + 6][0];
+    var mod = (r3 - r0) / 11; if (mod < 1) return null;
+    var me = [(r1 - r0) / mod, (r2 - r1) / mod, (r3 - r2) / mod, (f1 - f0) / mod, (f2 - f1) / mod], best = -1, bc = 1e9;
+    for (var s = 0; s < 106; s++) { var c = 0; for (var j = 0; j < 5; j++) { var d = me[j] - PSUM[s][j]; c += d * d; } if (c < bc) { bc = c; best = s; } }
+    return { s: best, c: bc, mod: mod };
+  }
+  function lerBordas(P) {
+    var E = bordas(P), res = [];
+    for (var i = 0; i < E.length; i++) {
+      if (E[i][1] !== 1) continue;
+      var s0 = simboloBordas(E, i); if (!s0 || s0.s < 103 || s0.c > 1.6) continue;
+      var vals = [s0.s], tot = s0.c, p = i + 6, ok = false;
+      for (var k = 1; k < 60; k++) {
+        // possível stop: 8 bordas restantes a partir de p e padrão 2331112
+        if (p + 7 < E.length && k >= 3) {
+          var el = []; for (var q = 0; q < 7; q++) el.push(E[p + q + 1][0] - E[p + q][0]);
+          var mod = (E[p + 6][0] - E[p][0] + (E[p + 7][0] - E[p + 6][0]) * 0) / 11; // 11 módulos até o último espaço do stop não existe; usa 2+3+3+1+1+1 = 11
+          var ok2 = E[p][1] === 1, pat = [2, 3, 3, 1, 1, 1, 2];
+          for (q = 0; q < 7 && ok2; q++) { var w = (E[p + q + 1][0] - E[p + q][0]) / mod; if (Math.abs(w - pat[q]) > 0.9) ok2 = false; }
+          if (ok2 && E.length === p + 8 + 0 || (ok2 && E.length >= p + 8)) {
+            var N = vals.length, soma = vals[0]; for (q = 1; q < N - 1; q++) soma += q * vals[q];
+            if (soma % 103 === vals[N - 1]) { var txt = charsDe(vals.slice(0, N - 1)); if (txt) { res.push({ valor: txt, custo: tot / N * 2 }); ok = true; } }
+            break;
+          }
+        }
+        var sk = simboloBordas(E, p); if (!sk || sk.s >= 103 || sk.c > 2.0) break;
+        vals.push(sk.s); tot += sk.c; p += 6;
+      }
+    }
+    return res;
+  }
+  function decodificarRecorte(g, w, h) {
+    // binariza cada linha com limiar local
+    var ww = Math.max(31, Math.round(w / 10)) | 1, half = ww >> 1, bm = new Uint8Array(w * h), pre = new Float64Array(w + 1), x, y;
+    for (y = 0; y < h; y++) {
+      pre[0] = 0; for (x = 0; x < w; x++) pre[x + 1] = pre[x] + g[y * w + x];
+      for (x = 0; x < w; x++) { var a = Math.max(0, x - half), b = Math.min(w, x + half + 1), mean = (pre[b] - pre[a]) / (b - a); bm[y * w + x] = g[y * w + x] < mean - 6 ? 1 : 0; }
+    }
+    // acha as linhas que realmente têm barras (muitas trocas de preto/branco) e descarta o resto (texto, bordas)
+    var tr = new Float32Array(h), sm = new Float32Array(h), mxT = 0, yy0, xx0;
+    for (yy0 = 0; yy0 < h; yy0++) { var t = 0, o0 = yy0 * w; for (xx0 = 1; xx0 < w; xx0++) if (bm[o0 + xx0] !== bm[o0 + xx0 - 1]) t++; tr[yy0] = t; }
+    for (yy0 = 0; yy0 < h; yy0++) { var sa = 0, kk = 0; for (var q = -5; q <= 5; q++) { var yq = yy0 + q; if (yq >= 0 && yq < h) { sa += tr[yq]; kk++; } } sm[yy0] = sa / kk; if (sm[yy0] > mxT) mxT = sm[yy0]; }
+    var thr = mxT * 0.6, bA = -1, bB = -1, curA = -1, gap = 0, mejor = 0;
+    for (yy0 = 0; yy0 <= h; yy0++) {
+      var on = yy0 < h && sm[yy0] >= thr;
+      if (on) { if (curA < 0) curA = yy0; gap = 0; }
+      else if (curA >= 0) { gap++; if (gap > 8 || yy0 === h) { var fimB = yy0 - gap; if (fimB - curA > mejor) { mejor = fimB - curA; bA = curA; bB = fimB; } curA = -1; gap = 0; } }
+    }
+    if (bA >= 0 && mejor >= 24) { var pad = Math.round(mejor * 0.04); bA = Math.max(0, bA + pad); bB = Math.min(h, bB - pad); var h2 = bB - bA; bm = bm.subarray(bA * w, bB * w); h = h2; }
+    var melhorS = 0, melhorV = -1, P = new Float32Array(w), C = new Uint16Array(w), y0 = h / 2;
+    function perfil(s) {
+      P.fill(0); C.fill(0);
+      for (var yy = 0; yy < h; yy++) { var off = Math.round(s * (yy - y0)), o = yy * w; for (var xx = 0; xx < w; xx++) { var sx = xx + off; if (sx >= 0 && sx < w) { P[xx] += bm[o + sx]; C[xx]++; } } }
+      for (var x3 = 0; x3 < w; x3++) P[x3] = C[x3] >= h * 0.85 ? P[x3] / C[x3] : 0;
+    }
+    for (var s = -0.12; s <= 0.1201; s += 0.01) {
+      perfil(s); var v = 0, nv = 0;
+      for (x = 0; x < w; x++) if (C[x] >= h * 0.85) { var f = P[x] - 0.5; v += f * f; nv++; }
+      v = nv > w * 0.6 ? v / nv : 0;
+      if (v > melhorV) { melhorV = v; melhorS = s; }
+    }
+    perfil(melhorS);
+    var rev = new Float32Array(w); for (x = 0; x < w; x++) rev[x] = P[w - 1 - x];
+    return lerBordas(P).concat(lerBordas(rev), lerPerfil(P), lerPerfil(rev));
+  }
+
+  // canvas -> lista de {valor, custo} (melhores primeiro)
+  function decodificar(canvas, opc) {
+    opc = opc || {};
+    var inicio = Date.now(), limite = opc.limiteMs || 15000;
+    var peq = cinzaDe(canvas, 900), grande = cinzaDe(canvas, 2400), sf = grande.w / peq.w;
+    var cands = candidatos(peq), achados = {}, cache = {};
+    for (var i = 0; i < cands.length && Date.now() - inicio < limite; i++) {
+      var c = cands[i], key = c.ang;
+      if (!cache[key]) cache[key] = rodar(grande, c.ang * Math.PI / 180);
+      var R = cache[key];
+      [[0.18, 0.3], [0.9, 0.5]].forEach(function (mg) {
+      if (Date.now() - inicio >= limite) return;
+      var mx = Math.round(c.w * sf * mg[0]), my = Math.round(c.h * sf * mg[1]);
+      var rx = Math.max(0, Math.round(c.x * sf - mx)), ry = Math.max(0, Math.round(c.y * sf - my));
+      var rw = Math.min(R.w - rx, Math.round(c.w * sf + 2 * mx)), rh = Math.min(R.h - ry, Math.round(c.h * sf + 2 * my));
+      if (rw < 100 || rh < 20) return;
+      var crop = new Uint8Array(rw * rh); for (var y = 0; y < rh; y++) crop.set(R.d.subarray((ry + y) * R.w + rx, (ry + y) * R.w + rx + rw), y * rw);
+      var janelas = [[0, 1], [0, 0.55], [0.22, 0.78], [0.45, 1], [0.1, 0.9]];
+      for (var wi = 0; wi < janelas.length && Date.now() - inicio < limite; wi++) {
+        var ja = Math.round(rh * janelas[wi][0]), jb = Math.round(rh * janelas[wi][1]);
+        decodificarRecorte(crop.subarray(ja * rw, jb * rw), rw, jb - ja).forEach(function (r) { var o = achados[r.valor]; if (!o || r.custo < o.custo) achados[r.valor] = r; });
+      }
+      });
+    }
+    return Object.keys(achados).map(function (k) { return achados[k]; }).sort(function (a, b) { return a.custo - b.custo; });
+  }
+  return { decodificar: decodificar, _t: {} };
+})();
+
+</script>
 <script>
 (function () {
   'use strict';
@@ -85,14 +335,14 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
     if (ehFirebase()) {
       // Firebase Realtime Database: cada mensagem é um item novo em hubcel/<canal>
       var urlFb = BASE + 'hubcel/' + topico + '.json';
-      try { r = await fetch(urlFb, { method: 'POST', body: JSON.stringify(corpo) }); if (!r.ok) detalhe = 'HTTP ' + r.status + (r.status === 401 || r.status === 403 ? ' (regras do banco não liberam escrita)' : ''); }
+      try { r = await fetch(urlFb, { method: 'POST', body: JSON.stringify(corpo) }); if (!r.ok) detalhe = 'HTTP ' + r.status + ' em ' + BASE.replace(/^https:\/\//, '') + (r.status === 401 || r.status === 403 ? ' (regras do banco não liberam escrita)' : ''); }
       catch (e0) { detalhe = 'sem conexão com o relé (' + (e0 && e0.message || e0) + ')'; }
       if (detalhe) throw new Error(detalhe);
       var rj = await r.json().catch(function () { return {}; });
       $('diag').textContent = '';
       return !!(rj && rj.name);
     }
-    try { r = await fetch(BASE + topico, { method: 'POST', body: corpo }); if (!r.ok) detalhe = 'HTTP ' + r.status; }
+    try { r = await fetch(BASE + topico, { method: 'POST', body: corpo }); if (!r.ok) detalhe = 'HTTP ' + r.status + ' em ' + BASE.replace(/^https:\/\//, ''); }
     catch (e1) {
       detalhe = 'POST bloqueado (' + (e1 && e1.message || e1) + ')';
       try {
@@ -140,41 +390,84 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
     return txt;
   }
   function achou(txt) {
-    var c = normalizar(txt); if (!c) return;
-    var agora = Date.now(); if (c === ultimo && agora - ultimoT < 3000) return; // mesma leitura seguida: ignora
+    var c = normalizar(txt); if (!c) return false;
+    var agora = Date.now(); if (c === ultimo && agora - ultimoT < 8000) return false; // mesma leitura seguida: ignora
     ultimo = c; ultimoT = agora;
     try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) {}
     try { var a = new (window.AudioContext || window.webkitAudioContext)(), o = a.createOscillator(); o.frequency.value = 1100; o.connect(a.destination); o.start(); setTimeout(function () { o.stop(); a.close(); }, 90); } catch (e) {}
-    enviarCodigo(c);
+    enviarCodigo(c); return true;
   }
 
-  var stream = null, rodando = false, trilha = null, usandoLib = null;
-  function carregarLib() {
-    return new Promise(function (res, rej) {
-      if (window.Html5Qrcode) return res();
-      var s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js'; s.onload = res; s.onerror = function () { rej(new Error('Não consegui carregar o leitor alternativo (precisa de internet).')); }; document.head.appendChild(s);
-    });
+  // ---- motores de leitura: o do próprio celular (rápido) + ZXing em WebAssembly (mais completo) ----
+  var FORMATOS = ['qr_code', 'code_128', 'code_39', 'code_93', 'ean_13', 'ean_8', 'itf', 'codabar', 'data_matrix', 'upc_a', 'upc_e'];
+  var nativo = null, zx = null, zxPromessa = null, zxStatus = '';
+  async function iniciarNativo() {
+    if (nativo || !('BarcodeDetector' in window)) return;
+    var fm = FORMATOS; try { var sup = await BarcodeDetector.getSupportedFormats(); fm = FORMATOS.filter(function (f) { return sup.indexOf(f) >= 0; }); } catch (e) {}
+    try { nativo = new BarcodeDetector({ formats: fm }); } catch (e) { try { nativo = new BarcodeDetector(); } catch (e2) { nativo = null; } }
   }
+  function carregarZx() {
+    if (zxPromessa) return zxPromessa;
+    function script(src) { return new Promise(function (res, rej) { var t = document.createElement('script'); t.src = src; t.onload = res; t.onerror = function () { rej(new Error('falha ' + src)); }; document.head.appendChild(t); }); }
+    zxPromessa = (async function () {
+      zxStatus = 'carregando leitor avançado…';
+      try { await script('https://fastly.jsdelivr.net/npm/barcode-detector@3/dist/iife/ponyfill.min.js'); }
+      catch (e) { await script('https://cdn.jsdelivr.net/npm/barcode-detector@3/dist/iife/ponyfill.min.js'); }
+      var api = window.BarcodeDetectionAPI; if (!api || !api.BarcodeDetector) throw new Error('leitor avançado indisponível');
+      try { zx = new api.BarcodeDetector({ formats: FORMATOS }); } catch (e) { zx = new api.BarcodeDetector(); }
+      await zx.detect(document.createElement('canvas')).catch(function () {}); // aquece (baixa o .wasm)
+      zxStatus = 'leitor avançado pronto';
+    })().catch(function (e) { zxStatus = 'leitor avançado indisponível (' + (e && e.message || e) + ')'; zxPromessa = null; });
+    return zxPromessa;
+  }
+  async function lerComMotores(fonte, soNativo) {
+    var out = [];
+    if (nativo) { try { (await nativo.detect(fonte)).forEach(function (r) { if (r.rawValue) out.push(r.rawValue); }); } catch (e) {} }
+    if (zx && !soNativo) { try { (await zx.detect(fonte)).forEach(function (r) { if (r.rawValue) out.push(r.rawValue); }); } catch (e) {} }
+    return out;
+  }
+  // entre vários códigos da mesma etiqueta, manda o melhor (ID$volume > QR com id > número de ~14 dígitos > resto)
+  function pontos(c) { if (/^\d{6,}\$\d+$/.test(c)) return 4; if (/^\d{11,16}$/.test(c)) return 3; return 0; } // só formatos da Jadlog: ID$volume ou número de 11 a 16 dígitos (ignora QR de propaganda, chave da NF etc.)
+  function melhor(lista) {
+    var b = null, pb = -1; lista.forEach(function (t) { var c = normalizar(t); if (!c) return; var p = pontos(c); if (p > pb) { pb = p; b = c; } });
+    return pb > 0 ? b : null;
+  }
+
+  var stream = null, rodando = false, trilha = null, ultimoEnvio = 0;
   async function ligar() {
     $('btnCam').disabled = true; aviso.hidden = false; aviso.textContent = 'Abrindo a câmera…';
     try {
-      if ('BarcodeDetector' in window) {
-        var fm = ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'itf', 'codabar', 'data_matrix', 'upc_a'];
-        try { var sup = await BarcodeDetector.getSupportedFormats(); fm = fm.filter(function (f) { return sup.indexOf(f) >= 0; }); } catch (e) {}
-        var det = new BarcodeDetector({ formats: fm });
-        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
-        var v = $('video'); v.srcObject = stream; await v.play(); trilha = stream.getVideoTracks()[0];
-        rodando = true; aviso.hidden = true; $('mira').hidden = false;
-        try { var cap = trilha.getCapabilities && trilha.getCapabilities(); if (cap && cap.torch) $('btnLanterna').hidden = false; } catch (e) {}
-        (async function laco() { while (rodando) { try { var r = await det.detect(v); if (r && r.length) achou(r[0].rawValue); } catch (e) {} await new Promise(function (x) { setTimeout(x, 120); }); } })();
-      } else {
-        await carregarLib();
-        var el = document.createElement('div'); el.id = 'lib'; el.style.cssText = 'position:absolute;inset:0'; $('cam').appendChild(el); $('video').hidden = true;
-        usandoLib = new Html5Qrcode('lib');
-        await usandoLib.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 260, height: 160 } }, function (t) { achou(t); }, function () {});
-        rodando = true; aviso.hidden = true;
-      }
+      await iniciarNativo(); carregarZx();
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+      var v = $('video'); v.srcObject = stream; await v.play(); trilha = stream.getVideoTracks()[0];
+      rodando = true; aviso.hidden = true; $('mira').hidden = false;
+      try {
+        var cap = trilha.getCapabilities ? trilha.getCapabilities() : {}, adv = [];
+        if (cap.torch) $('btnLanterna').hidden = false;
+        if (cap.focusMode && cap.focusMode.indexOf('continuous') >= 0) adv.push({ focusMode: 'continuous' });
+        if (adv.length) await trilha.applyConstraints({ advanced: adv }).catch(function () {});
+        if (cap.zoom && cap.zoom.max > cap.zoom.min) { var z = $('zoom'); z.min = cap.zoom.min; z.max = Math.min(cap.zoom.max, 6); z.step = cap.zoom.step || 0.1; z.value = Math.min(cap.zoom.max, Math.max(cap.zoom.min, 1.5)); z.hidden = false; trilha.applyConstraints({ advanced: [{ zoom: +z.value }] }).catch(function () {}); z.oninput = function () { trilha.applyConstraints({ advanced: [{ zoom: +z.value }] }).catch(function () {}); }; }
+      } catch (e) {}
       $('btnCam').textContent = 'Desligar câmera'; $('btnCam').disabled = false;
+      var cnv = document.createElement('canvas'), g = cnv.getContext('2d', { willReadFrequently: true });
+      (async function laco() {
+        while (rodando) {
+          try {
+            var w = v.videoWidth, h = v.videoHeight;
+            if (w && h) {
+              var achados = [];
+              if (nativo) achados = achados.concat(await lerComMotores(v, true));
+              if (zx && rodando) { cnv.width = w; cnv.height = h; g.drawImage(v, 0, 0, w, h); achados = achados.concat(await lerComMotores(cnv)); }
+              var c = melhor(achados);
+              if (c && Date.now() - ultimoEnvio > 1200 && achou(c)) ultimoEnvio = Date.now();
+              if (!nativo && !zx && zxStatus) { aviso.hidden = false; aviso.textContent = zxStatus; }
+              else if (!nativo && !zx) { aviso.hidden = false; aviso.textContent = 'Preparando o leitor…'; }
+              else if (aviso.textContent.indexOf('leitor') >= 0) aviso.hidden = true;
+            }
+          } catch (e) {}
+          await new Promise(function (x) { setTimeout(x, 60); });
+        }
+      })();
     } catch (e) {
       aviso.hidden = false; aviso.textContent = (e && e.name === 'NotAllowedError') ? 'Permita o uso da câmera nas configurações do navegador e tente de novo.' : ('Não consegui abrir a câmera: ' + (e && e.message || e));
       $('btnCam').disabled = false; await desligar(true);
@@ -183,8 +476,7 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
   async function desligar(manter) {
     rodando = false;
     if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
-    if (usandoLib) { try { await usandoLib.stop(); usandoLib.clear(); } catch (e) {} usandoLib = null; var l = $('lib'); if (l) l.remove(); $('video').hidden = false; }
-    $('mira').hidden = true; $('btnLanterna').hidden = true; $('btnCam').textContent = 'Ligar câmera';
+    $('mira').hidden = true; $('btnLanterna').hidden = true; $('zoom').hidden = true; $('btnCam').textContent = 'Ligar câmera';
     if (!manter) { aviso.hidden = false; aviso.textContent = 'Câmera desligada.'; }
   }
   $('btnCam').addEventListener('click', function () { if (rodando) desligar(); else ligar(); });
@@ -217,22 +509,12 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
     for (i = 0; i < n; i++) { var x = Math.max(0, Math.min(255, (cinza[i] - lo) * esc)); if (modo === 'bin') x = cinza[i] > lim ? 255 : 0; d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = x; d[i * 4 + 3] = 255; }
     g.putImageData(im, 0, 0); return o;
   }
-  var detFoto = null;
-  async function lerImagem(canvas) {
-    if ('BarcodeDetector' in window) {
-      if (!detFoto) { var fm = ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'itf', 'codabar', 'data_matrix', 'upc_a']; try { var sup = await BarcodeDetector.getSupportedFormats(); fm = fm.filter(function (f) { return sup.indexOf(f) >= 0; }); } catch (e) {} detFoto = new BarcodeDetector({ formats: fm }); }
-      try { var r = await detFoto.detect(canvas); return r.map(function (x) { return x.rawValue; }); } catch (e) { return []; }
-    }
-    if (!window.Html5Qrcode) return [];
-    var blob = await new Promise(function (res) { canvas.toBlob(res, 'image/jpeg', 0.92); });
-    var h = document.getElementById('libfoto'); if (!h) { h = document.createElement('div'); h.id = 'libfoto'; h.style.display = 'none'; document.body.appendChild(h); }
-    try { var q = new Html5Qrcode('libfoto'); var t = await q.scanFile(new File([blob], 'f.jpg', { type: 'image/jpeg' }), false); try { q.clear(); } catch (e) {} return [t]; } catch (e) { return []; }
-  }
+  async function lerImagem(canvas) { return lerComMotores(canvas); }
   async function processarFoto(file) {
     msgAchados('Lendo a foto… (pode levar alguns segundos)');
-    var achados = {}, inicio = Date.now();
+    var achados = {}, reconstruidos = {}, inicio = Date.now();
     try {
-      if (!('BarcodeDetector' in window)) await carregarLib();
+      await iniciarNativo(); await carregarZx(); if (!nativo && !zx) throw new Error(zxStatus || 'nenhum leitor disponível (precisa de internet)');
       var bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
       var base = canvasDe(bmp, 2400), cands = [];
       for (var rot = 0; rot < 2; rot++) {
@@ -245,18 +527,21 @@ input[type=text] { flex:1; min-width:0; height:48px; padding:0 12px; border:1px 
           [[0, 0], [W - tw, 0], [0, H - th], [W - tw, H - th], [(W - tw) / 2, (H - th) / 2]].forEach(function (p) { cands.push({ c: cv, p: p, w: tw, h: th }); });
         }
       }
-      for (var i = 0; i < cands.length && Date.now() - inicio < 25000; i++) {
+      for (var i = 0; i < cands.length && Date.now() - inicio < 12000; i++) {
         var it = cands[i], cnv = it.p ? recorte(it.c, it.p[0], it.p[1], it.w, it.h, 1.5) : it;
         msgAchados('Lendo a foto… ' + Math.round((i + 1) * 100 / cands.length) + '%' + (Object.keys(achados).length ? ' — ' + Object.keys(achados).length + ' código(s) achado(s)' : ''));
         var lidos = await lerImagem(cnv);
         lidos.forEach(function (t) { t = normalizar(t); if (t) achados[t] = true; });
         await new Promise(function (r) { setTimeout(r, 0); });
       }
+      msgAchados('Reconstruindo códigos riscados… (até 25 s)');
+      await new Promise(function (r) { setTimeout(r, 50); });
+      try { Rasurado.decodificar(canvasDe(bmp, 2400), { limiteMs: 22000 }).forEach(function (r) { if (!achados[r.valor]) { achados[r.valor] = true; reconstruidos[r.valor] = true; } }); } catch (e) {}
     } catch (e) { msgAchados('Não consegui ler a foto: ' + (e && e.message || e)); return; }
     var lista2 = Object.keys(achados);
     if (!lista2.length) { msgAchados('Nenhum código legível nesta foto. Tente outra foto, mais perto e com luz, ou digite o número impresso.'); return; }
     achadosEl.innerHTML = ''; var t0 = document.createElement('div'); t0.className = 'msg'; t0.textContent = 'Toque no código certo para enviar ao computador:'; achadosEl.appendChild(t0);
-    lista2.forEach(function (t) { var bt = document.createElement('button'); bt.textContent = t; bt.addEventListener('click', function () { ultimo = ''; achou(t); bt.disabled = true; bt.textContent = t + ' ✓'; }); achadosEl.appendChild(bt); });
+    lista2.forEach(function (t) { var bt = document.createElement('button'); bt.textContent = t + (reconstruidos[t] ? '  (reconstruído)' : ''); bt.addEventListener('click', function () { ultimo = ''; achou(t); bt.disabled = true; bt.textContent = t + ' ✓'; }); achadosEl.appendChild(bt); });
   }
   $('btnFoto').addEventListener('click', function () { $('inFoto').value = ''; $('inFoto').click(); });
   $('inFoto').addEventListener('change', function () { var f = $('inFoto').files && $('inFoto').files[0]; if (f) { if (rodando) desligar(); processarFoto(f); } });
