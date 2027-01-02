@@ -386,7 +386,17 @@ var Rasurado = (function () {
   var ultimo = '', ultimoT = 0;
   function normalizar(txt) {
     txt = String(txt || '').trim();
-    if (txt.charAt(0) === '{') { try { var o = JSON.parse(txt); if (o && o.bc) return String(o.bc); if (o && o.id) return String(o.id); } catch (e) {} }
+    if (txt.charAt(0) === '{') {
+      try {
+        var o = JSON.parse(txt);
+        if (o && typeof o.bc === 'string') {
+          // QR Jadlog: bc pode ser "ID$volume" + extras; extrai só a parte ID$volume
+          var q = /^\s*([0-9A-Za-z]{5,25})\s*\$\s*(\d{1,3})/.exec(o.bc);
+          return q ? (q[1].toUpperCase() + '$' + q[2]) : String(o.bc);
+        }
+        if (o && o.id) return String(o.id);
+      } catch (e) {}
+    }
     return txt;
   }
   function achou(txt) {
@@ -426,8 +436,18 @@ var Rasurado = (function () {
     if (zx && !soNativo) { try { (await zx.detect(fonte)).forEach(function (r) { if (r.rawValue) out.push(r.rawValue); }); } catch (e) {} }
     return out;
   }
-  // entre vários códigos da mesma etiqueta, manda o melhor (ID$volume > QR com id > número de ~14 dígitos > resto)
-  function pontos(c) { if (/^\d{6,}\$\d+$/.test(c)) return 4; if (/^\d{11,16}$/.test(c)) return 3; return 0; } // só formatos da Jadlog: ID$volume ou número de 11 a 16 dígitos (ignora QR de propaganda, chave da NF etc.)
+  // entre vários códigos da mesma etiqueta, manda o melhor (ID$volume > QR JSON com bc > alfanumérico 5-25 > número de 11-16 > resto)
+  // A validação final é feita na extensão (padraoCodigo/lerCodigo). Aqui filtra só lixo evidente (propaganda, chave NF de 44 dígitos).
+  function pontos(c) {
+    if (/^\d{6,}\$\d+$/.test(c)) return 5;                  // ID$volume (ex.: 13487800000065$001)
+    if (/^[0-9A-Z]{5,25}\$\d{1,3}$/i.test(c)) return 5;    // alfanumérico$volume
+    if (/^JADBR/i.test(c)) return 4;                         // etiqueta JADBR
+    if (/^[0-9A-Z]{5,25}$/i.test(c) && /\d/.test(c)) return 3; // alfanumérico 5-25 com ao menos 1 dígito (código de barras comum)
+    if (/^\d{11,16}$/.test(c)) return 3;                     // número puro 11-16 dígitos
+    if (/^\d{9,10}$/.test(c)) return 2;                      // número curto (9-10 dígitos)
+    // ignora: chave NF (44 dígitos), URLs, textos de propaganda, strings sem números
+    return 0;
+  }
   function melhor(lista) {
     var b = null, pb = -1; lista.forEach(function (t) { var c = normalizar(t); if (!c) return; var p = pontos(c); if (p > pb) { pb = p; b = c; } });
     return pb > 0 ? b : null;
