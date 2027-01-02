@@ -472,12 +472,25 @@ var Rasurado = (function () {
     $('btnCam').disabled = true; aviso.hidden = false; aviso.textContent = 'Abrindo a câmera…';
     try {
       iniciarNativo(); carregarZx();
+      aviso.textContent = 'Pedindo acesso à câmera…';
       stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
-      var v = $('video'); v.srcObject = stream;
-      await new Promise(function (ok, nao) {
-        v.onloadedmetadata = function () { v.play().then(ok).catch(nao); };
-        setTimeout(function () { nao(new Error('câmera demorou demais para abrir')); }, 8000);
+      aviso.textContent = 'Câmera obtida, iniciando vídeo…';
+      var v = $('video');
+      if (!v) { aviso.textContent = 'Erro: elemento de vídeo não encontrado.'; $('btnCam').disabled = false; return; }
+      v.srcObject = stream;
+      // Esperar o vídeo carregar antes de dar play — necessário em mobile
+      await new Promise(function (ok, falha) {
+        var pronto = false;
+        function resolver() { if (!pronto) { pronto = true; ok(); } }
+        v.addEventListener('loadeddata', resolver, { once: true });
+        v.addEventListener('canplay', resolver, { once: true });
+        // Se já tem dados (re-ligando câmera), resolve direto
+        if (v.readyState >= 2) resolver();
+        // Timeout de segurança: 6s
+        setTimeout(function () { if (!pronto) { pronto = true; ok(); } }, 6000);
       });
+      aviso.textContent = 'Dando play…';
+      await v.play();
       aviso.hidden = true;
       trilha = stream.getVideoTracks()[0];
       rodando = true;
