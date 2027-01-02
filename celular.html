@@ -403,13 +403,18 @@ var Rasurado = (function () {
     var c = normalizar(txt); if (!c) return false;
     var agora = Date.now(); if (c === ultimo && agora - ultimoT < 8000) return false; // mesma leitura seguida: ignora
     ultimo = c; ultimoT = agora;
-    try { if (navigator.vibrate) navigator.vibrate([80, 40, 80]); } catch (e) {}
+    try { if (navigator.vibrate) navigator.vibrate([60, 30, 60]); } catch (e) {}
     try {
-      var a = new (window.AudioContext || window.webkitAudioContext)(), g = a.createGain();
-      g.gain.value = 0.5; g.connect(a.destination);
-      var o1 = a.createOscillator(); o1.type = 'square'; o1.frequency.value = 1800; o1.connect(g); o1.start(a.currentTime); o1.stop(a.currentTime + 0.08);
-      var o2 = a.createOscillator(); o2.type = 'square'; o2.frequency.value = 1400; o2.connect(g); o2.start(a.currentTime + 0.1); o2.stop(a.currentTime + 0.12);
-      setTimeout(function () { a.close(); }, 300);
+      var a = new (window.AudioContext || window.webkitAudioContext)(), t = a.currentTime;
+      var g = a.createGain(); g.connect(a.destination);
+      g.gain.setValueAtTime(0.4, t);
+      g.gain.linearRampToValueAtTime(0.0, t + 0.35);
+      // acorde de "acerto": três notas subindo rápido (tipo moeda de videogame)
+      [[880, 0, 0.1], [1175, 0.07, 0.14], [1760, 0.12, 0.35]].forEach(function (n) {
+        var o = a.createOscillator(); o.type = 'triangle'; o.frequency.value = n[0];
+        o.connect(g); o.start(t + n[1]); o.stop(t + n[2]);
+      });
+      setTimeout(function () { a.close(); }, 500);
     } catch (e) {}
     enviarCodigo(c); return true;
   }
