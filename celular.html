@@ -304,6 +304,8 @@ var Rasurado = (function () {
   var BASE = 'https://ntfy.sh/';  // pode ser trocado pelo relé próprio que vem no QR (3ª parte)
   var $ = function (id) { return document.getElementById(id); };
   var estado = $('estado'), aviso = $('aviso'), lista = $('lista'), vazio = $('vazio');
+  // proteção: se os elementos não existem (preview do Claude.ai muda os IDs), cria elementos falsos
+  if (!aviso) { aviso = document.createElement('div'); estado = document.createElement('span'); lista = document.createElement('ul'); vazio = document.createElement('div'); }
 
   // ---- pareamento: #canal.chave (vem do QR do computador) ----
   var par = '';
