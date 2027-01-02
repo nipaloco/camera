@@ -16,7 +16,8 @@ header b { font-size:16px; }
 main { flex:1; display:flex; flex-direction:column; gap:12px; padding:12px 16px calc(12px + env(safe-area-inset-bottom)); min-height:0; }
 #cam { position:relative; background:#0d0f12; border-radius:8px; overflow:hidden; aspect-ratio:4/3; width:100%; max-height:46vh; }
 #cam video { width:100%; height:100%; object-fit:cover; display:block; }
-#mira { position:absolute; inset:18% 10%; border:2px solid rgba(255,255,255,.85); border-radius:8px; pointer-events:none; }
+#flash { position:absolute; inset:0; background:var(--ok); opacity:0; pointer-events:none; transition:opacity .15s; }
+#flash.on { opacity:.25; transition:none; }
 #aviso { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:16px; color:#fff; font-size:15px; }
 .linha { display:flex; gap:8px; }
 button { font:inherit; font-weight:600; height:48px; padding:0 16px; border-radius:8px; border:1px solid var(--bd); background:var(--sf); color:var(--tx); }
@@ -40,7 +41,7 @@ input[type=range] { width:100%; height:32px; }
 <body>
 <header><b>Leitor do Hub Platform</b><span id="estado" class="wr">Sem conexão</span></header>
 <main>
-  <div id="cam"><video id="video" playsinline muted></video><div id="mira" hidden></div><div id="aviso">Toque em “Ligar câmera” para começar.</div></div>
+  <div id=”cam”><video id=”video” playsinline muted></video><div id=”flash”></div><div id=”aviso”>Toque em “Ligar câmera” para começar.</div></div>
   <div class="linha"><button id="btnCam" class="pri">Ligar câmera</button><button id="btnLanterna" hidden>Lanterna</button></div>
   <input id="zoom" type="range" hidden aria-label="Zoom">
   <div class="linha"><button id="btnFoto" style="flex:1">Foto da etiqueta rasurada</button><input id="inFoto" type="file" accept="image/*" capture="environment" hidden></div>
@@ -471,32 +472,63 @@ var Rasurado = (function () {
       await iniciarNativo(); carregarZx();
       stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
       var v = $('video'); v.srcObject = stream; await v.play(); trilha = stream.getVideoTracks()[0];
-      rodando = true; aviso.hidden = true; $('mira').hidden = false;
+      rodando = true; aviso.hidden = true;
       try {
         var cap = trilha.getCapabilities ? trilha.getCapabilities() : {}, adv = [];
         if (cap.torch) $('btnLanterna').hidden = false;
         if (cap.focusMode && cap.focusMode.indexOf('continuous') >= 0) adv.push({ focusMode: 'continuous' });
         if (adv.length) await trilha.applyConstraints({ advanced: adv }).catch(function () {});
         if (cap.zoom && cap.zoom.max > cap.zoom.min) { var z = $('zoom'); z.min = cap.zoom.min; z.max = Math.min(cap.zoom.max, 6); z.step = cap.zoom.step || 0.1; z.value = Math.min(cap.zoom.max, Math.max(cap.zoom.min, 1.5)); z.hidden = false; trilha.applyConstraints({ advanced: [{ zoom: +z.value }] }).catch(function () {}); z.oninput = function () { trilha.applyConstraints({ advanced: [{ zoom: +z.value }] }).catch(function () {}); }; }
+        // tap-to-focus: tocar na tela foca naquele ponto
+        v.addEventListener('click', function (ev) {
+          if (!trilha || !cap.focusMode) return;
+          try {
+            var rect = v.getBoundingClientRect();
+            var x = (ev.clientX - rect.left) / rect.width, y = (ev.clientY - rect.top) / rect.height;
+            var opts = { advanced: [{ focusMode: 'manual' }] };
+            if (cap.pointsOfInterest) opts.advanced[0].pointsOfInterest = [{ x: x, y: y }];
+            trilha.applyConstraints(opts).then(function () {
+              setTimeout(function () { trilha.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {}); }, 2000);
+            }).catch(function () {});
+          } catch (e) {}
+        });
       } catch (e) {}
       $('btnCam').textContent = 'Desligar câmera'; $('btnCam').disabled = false;
-      var cnv = document.createElement('canvas'), g = cnv.getContext('2d', { willReadFrequently: true });
+      var cnv = document.createElement('canvas'), g2 = cnv.getContext('2d', { willReadFrequently: true });
+      var cnv2 = document.createElement('canvas'), g2b = cnv2.getContext('2d', { willReadFrequently: true });
+      function girarFrame(src, graus) {
+        var sw = src.width || src.videoWidth, sh = src.height || src.videoHeight;
+        if (graus === 180) { cnv2.width = sw; cnv2.height = sh; g2b.translate(sw, sh); g2b.rotate(Math.PI); g2b.drawImage(src, 0, 0); g2b.setTransform(1, 0, 0, 1, 0, 0); return cnv2; }
+        cnv2.width = sh; cnv2.height = sw; g2b.translate(graus === 90 ? sh : 0, graus === 90 ? 0 : sw);
+        g2b.rotate(graus * Math.PI / 180); g2b.drawImage(src, 0, 0); g2b.setTransform(1, 0, 0, 1, 0, 0); return cnv2;
+      }
+      var rotacao = 0; // alterna 0, 90, 180, 270 a cada frame para cobrir todas as direções
       (async function laco() {
         while (rodando) {
           try {
             var w = v.videoWidth, h = v.videoHeight;
             if (w && h) {
               var achados = [];
-              if (nativo) achados = achados.concat(await lerComMotores(v, true));
-              if (zx && rodando) { cnv.width = w; cnv.height = h; g.drawImage(v, 0, 0, w, h); achados = achados.concat(await lerComMotores(cnv)); }
+              // frame direto (nativo é rápido, roda sempre)
+              if (nativo) { try { (await nativo.detect(v)).forEach(function (r) { if (r.rawValue) achados.push(r.rawValue); }); } catch (e) {} }
+              // ZXing no frame direto
+              if (zx && rodando) { cnv.width = w; cnv.height = h; g2.drawImage(v, 0, 0, w, h); try { (await zx.detect(cnv)).forEach(function (r) { if (r.rawValue) achados.push(r.rawValue); }); } catch (e) {} }
+              // se não achou, tenta frame girado (uma rotação por ciclo para manter velocidade)
+              if (!achados.length && zx && rodando) {
+                rotacao = (rotacao + 90) % 360;
+                if (rotacao > 0) {
+                  var girado = girarFrame(cnv.width ? cnv : v, rotacao);
+                  try { (await zx.detect(girado)).forEach(function (r) { if (r.rawValue) achados.push(r.rawValue); }); } catch (e) {}
+                }
+              }
               var c = melhor(achados);
-              if (c && Date.now() - ultimoEnvio > 1200 && achou(c)) ultimoEnvio = Date.now();
+              if (c && Date.now() - ultimoEnvio > 1200 && achou(c)) { ultimoEnvio = Date.now(); flashVerde(); }
               if (!nativo && !zx && zxStatus) { aviso.hidden = false; aviso.textContent = zxStatus; }
               else if (!nativo && !zx) { aviso.hidden = false; aviso.textContent = 'Preparando o leitor…'; }
               else if (aviso.textContent.indexOf('leitor') >= 0) aviso.hidden = true;
             }
           } catch (e) {}
-          await new Promise(function (x) { setTimeout(x, 60); });
+          await new Promise(function (x) { setTimeout(x, 30); }); // 30ms entre frames (~33 fps)
         }
       })();
     } catch (e) {
@@ -504,10 +536,11 @@ var Rasurado = (function () {
       $('btnCam').disabled = false; await desligar(true);
     }
   }
+  function flashVerde() { var f = $('flash'); f.classList.add('on'); setTimeout(function () { f.classList.remove('on'); }, 200); }
   async function desligar(manter) {
     rodando = false;
     if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
-    $('mira').hidden = true; $('btnLanterna').hidden = true; $('zoom').hidden = true; $('btnCam').textContent = 'Ligar câmera';
+    $('btnLanterna').hidden = true; $('zoom').hidden = true; $('btnCam').textContent = 'Ligar câmera';
     if (!manter) { aviso.hidden = false; aviso.textContent = 'Câmera desligada.'; }
   }
   $('btnCam').addEventListener('click', function () { if (rodando) desligar(); else ligar(); });
@@ -558,20 +591,36 @@ var Rasurado = (function () {
           [[0, 0], [W - tw, 0], [0, H - th], [W - tw, H - th], [(W - tw) / 2, (H - th) / 2]].forEach(function (p) { cands.push({ c: cv, p: p, w: tw, h: th }); });
         }
       }
+      var enviouDireto = false;
       for (var i = 0; i < cands.length && Date.now() - inicio < 12000; i++) {
-        var it = cands[i], cnv = it.p ? recorte(it.c, it.p[0], it.p[1], it.w, it.h, 1.5) : it;
-        msgAchados('Lendo a foto… ' + Math.round((i + 1) * 100 / cands.length) + '%' + (Object.keys(achados).length ? ' — ' + Object.keys(achados).length + ' código(s) achado(s)' : ''));
-        var lidos = await lerImagem(cnv);
-        lidos.forEach(function (t) { t = normalizar(t); if (t) achados[t] = true; });
+        var it = cands[i], cnvF = it.p ? recorte(it.c, it.p[0], it.p[1], it.w, it.h, 1.5) : it;
+        msgAchados('Lendo a foto… ' + Math.round((i + 1) * 100 / cands.length) + '%' + (Object.keys(achados).length ? ' — ' + Object.keys(achados).length + ' código(s)' : ''));
+        var lidos = await lerImagem(cnvF);
+        lidos.forEach(function (t) { t = normalizar(t); if (t && pontos(t) > 0) achados[t] = true; });
+        // achou um código bom? envia direto sem esperar o resto
+        if (!enviouDireto && Object.keys(achados).length) {
+          var m = melhor(Object.keys(achados).map(function (k) { return k; }));
+          if (m) { ultimo = ''; achou(m); enviouDireto = true; flashVerde(); msgAchados('Código enviado: ' + m); }
+        }
         await new Promise(function (r) { setTimeout(r, 0); });
       }
-      msgAchados('Reconstruindo códigos riscados… (até 25 s)');
-      await new Promise(function (r) { setTimeout(r, 50); });
-      try { Rasurado.decodificar(canvasDe(bmp, 2400), { limiteMs: 22000 }).forEach(function (r) { if (!achados[r.valor]) { achados[r.valor] = true; reconstruidos[r.valor] = true; } }); } catch (e) {}
+      // se não achou pelos motores normais, tenta o Rasurado
+      if (!Object.keys(achados).length) {
+        msgAchados('Reconstruindo códigos riscados… (até 25 s)');
+        await new Promise(function (r) { setTimeout(r, 50); });
+        try { Rasurado.decodificar(canvasDe(bmp, 2400), { limiteMs: 22000 }).forEach(function (r) {
+          if (!achados[r.valor]) { achados[r.valor] = true; reconstruidos[r.valor] = true; }
+          // primeiro reconstruído: envia direto
+          if (!enviouDireto && pontos(r.valor) > 0) { ultimo = ''; achou(r.valor); enviouDireto = true; flashVerde(); msgAchados('Código reconstruído enviado: ' + r.valor); }
+        }); } catch (e) {}
+      }
     } catch (e) { msgAchados('Não consegui ler a foto: ' + (e && e.message || e)); return; }
     var lista2 = Object.keys(achados);
     if (!lista2.length) { msgAchados('Nenhum código legível nesta foto. Tente outra foto, mais perto e com luz, ou digite o número impresso.'); return; }
-    achadosEl.innerHTML = ''; var t0 = document.createElement('div'); t0.className = 'msg'; t0.textContent = 'Toque no código certo para enviar ao computador:'; achadosEl.appendChild(t0);
+    if (enviouDireto && lista2.length === 1) return; // já enviou o único código
+    achadosEl.innerHTML = ''; var t0 = document.createElement('div'); t0.className = 'msg';
+    t0.textContent = enviouDireto ? 'Já enviei o melhor código. Outros encontrados:' : 'Toque no código certo para enviar ao computador:';
+    achadosEl.appendChild(t0);
     lista2.forEach(function (t) { var bt = document.createElement('button'); bt.textContent = t + (reconstruidos[t] ? '  (reconstruído)' : ''); bt.addEventListener('click', function () { ultimo = ''; achou(t); bt.disabled = true; bt.textContent = t + ' ✓'; }); achadosEl.appendChild(bt); });
   }
   $('btnFoto').addEventListener('click', function () { $('inFoto').value = ''; $('inFoto').click(); });
